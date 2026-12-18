@@ -69,6 +69,10 @@ func NewMultiWatcher(
 	// Cross-daemon proxy-edge minting: mint proxy edges on incremental
 	// re-resolution too, when the daemon installed a prober (flag on).
 	mi.applyRemoteStitch(mw.resolver)
+	// Reconectar los watchers vivos si el repo único se re-mintea con su
+	// prefijo; así las siguientes actualizaciones incrementales usan el
+	// prefijo real en lugar del vacío de la etapa single-repo.
+	mi.SetOnIndexerReplaced(mw.replaceIndexer)
 
 	for prefix, cfg := range configs {
 		if err := mw.createWatcher(prefix, cfg); err != nil {
@@ -221,6 +225,8 @@ func (mw *MultiWatcher) forwardEvents(prefix string, w *Watcher) {
 	for {
 		select {
 		case <-mw.done:
+			return
+		case <-w.done:
 			return
 		case ev, ok := <-w.Events():
 			if !ok {
@@ -402,17 +408,30 @@ func (mw *MultiWatcher) AddRepo(repoPrefix string, cfg config.WatchConfig) error
 		return fmt.Errorf("watcher already exists for repo: %s", repoPrefix)
 	}
 
-	if err := mw.createWatcher(repoPrefix, cfg); err != nil {
+	if err := mw.launchRepoWatcherLocked(repoPrefix, cfg); err != nil {
 		mw.logger.Warn("failed to add watcher for repo",
 			zap.String("prefix", repoPrefix),
 			zap.Error(err),
 		)
 		return err
 	}
+	return nil
+}
+
+// launchRepoWatcherLocked construye, arranca y registra el watcher de
+// ficheros, el git-watcher, el poller y el reenviador de eventos de un
+// repo. Es el punto compartido entre AddRepo y replaceIndexer para que un
+// re-enganche no pierda callbacks ni configure distinto el watcher nuevo.
+// Requiere mw.mu tomado y que no exista ya un watcher para el prefijo.
+func (mw *MultiWatcher) launchRepoWatcherLocked(repoPrefix string, cfg config.WatchConfig) error {
+	if err := mw.createWatcher(repoPrefix, cfg); err != nil {
+		return err
+	}
 
 	w := mw.watchers[repoPrefix]
 	meta := mw.multi.GetMetadata(repoPrefix)
 	if meta == nil {
+		delete(mw.watchers, repoPrefix)
 		return fmt.Errorf("repository metadata not found: %s", repoPrefix)
 	}
 
@@ -453,6 +472,46 @@ func (mw *MultiWatcher) AddRepo(repoPrefix string, cfg config.WatchConfig) error
 
 	go mw.forwardEvents(repoPrefix, w)
 	return nil
+}
+
+// replaceIndexer sustituye los watchers del repo cuando el repo único se
+// re-mintea con prefijo al entrar en modo multi-repo. Los watchers guardan
+// el *Indexer con el que nacieron; sin este re-enganche seguirían
+// escribiendo nodos, rutas de fichero y el sello repo_index_state con el
+// prefijo vacío.
+func (mw *MultiWatcher) replaceIndexer(repoPrefix string, idx *Indexer) {
+	mw.mu.Lock()
+	select {
+	case <-mw.done:
+		mw.mu.Unlock()
+		return
+	default:
+	}
+	w, exists := mw.watchers[repoPrefix]
+	if !exists || w == nil || w.indexer == idx {
+		mw.mu.Unlock()
+		return
+	}
+	cfg := w.config
+	if gw, ok := mw.gitWatchers[repoPrefix]; ok {
+		_ = gw.Stop()
+		delete(mw.gitWatchers, repoPrefix)
+	}
+	if mw.started[repoPrefix] {
+		_ = w.Stop()
+	}
+	delete(mw.watchers, repoPrefix)
+	delete(mw.started, repoPrefix)
+
+	err := mw.launchRepoWatcherLocked(repoPrefix, cfg)
+	mw.mu.Unlock()
+	if err != nil {
+		mw.logger.Warn("failed to re-attach watcher after repo re-mint",
+			zap.String("prefix", repoPrefix), zap.Error(err))
+		return
+	}
+	mw.logger.Info("watcher re-attached to re-minted repo indexer",
+		zap.String("prefix", repoPrefix))
 }
 
 // RemoveRepo stops and removes the watcher for a repo.
