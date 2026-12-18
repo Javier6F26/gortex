@@ -80,6 +80,13 @@ func BuildFromSource(src FileSource, relPaths []string) *Searcher {
 // its lines. Results are ordered by file, then by line. A non-positive
 // limit returns every match.
 func (s *Searcher) Grep(query string, limit int) []Match {
+	return s.GrepFiltered(query, nil, limit)
+}
+
+// GrepFiltered busca igual que Grep pero solo considera las rutas para las que
+// keep devuelve true, aplicando limit dentro de las rutas permitidas. Así un
+// repo o path fuera de alcance no consume la página de resultados.
+func (s *Searcher) GrepFiltered(query string, keep func(string) bool, limit int) []Match {
 	if query == "" {
 		return nil
 	}
@@ -89,6 +96,9 @@ func (s *Searcher) Grep(query string, limit int) []Match {
 			continue
 		}
 		rel := s.paths[docID]
+		if keep != nil && !keep(rel) {
+			continue
+		}
 		content, err := s.src.ReadFile(rel)
 		if err != nil {
 			continue
@@ -125,6 +135,12 @@ func (s *Searcher) DocCount() int { return s.ix.DocCount() }
 // pathPrefix, when non-empty, restricts the scan to files whose
 // forward-slash repo-relative path starts with it.
 func (s *Searcher) GrepRegexp(re *regexp.Regexp, requiredLiterals []string, pathPrefix string, limit int) []Match {
+	return s.GrepRegexpFiltered(re, requiredLiterals, pathPrefix, nil, limit)
+}
+
+// GrepRegexpFiltered es la variante filtrada de GrepRegexp: keep se evalúa
+// antes de recortar por limit y nil equivale al comportamiento sin filtro.
+func (s *Searcher) GrepRegexpFiltered(re *regexp.Regexp, requiredLiterals []string, pathPrefix string, keep func(string) bool, limit int) []Match {
 	if re == nil {
 		return nil
 	}
@@ -175,6 +191,9 @@ func (s *Searcher) GrepRegexp(re *regexp.Regexp, requiredLiterals []string, path
 		}
 		rel := s.paths[docID]
 		if pathPrefix != "" && !strings.HasPrefix(rel, pathPrefix) {
+			continue
+		}
+		if keep != nil && !keep(rel) {
 			continue
 		}
 		content, err := s.src.ReadFile(rel)

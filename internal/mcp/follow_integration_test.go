@@ -494,3 +494,75 @@ func TestFollower_DocEtagStable(t *testing.T) {
 	require.NotEmpty(t, a["etag"])
 	require.Equal(t, a["etag"], b["etag"], "identical reconstructions must share an etag")
 }
+
+// Un follower en marcha refresca search_text y el registro de contratos cuando
+// el escritor añade un repo nuevo, sin reiniciar, y respeta repo: al filtrar.
+func TestFollower_SearchTextAndContracts_RefreshWithLiveWriter(t *testing.T) {
+	t.Setenv("GORTEX_FOLLOW_REFRESH_INTERVAL", "0")
+	follower, dsn, schema := seedFollower(t)
+	ctx := context.Background()
+	w, err := store_pg.Open(ctx, store_pg.Config{DSN: dsn, Schema: schema})
+	require.NoError(t, err)
+	defer func() { _ = w.Close() }()
+
+	w.AddNode(&graph.Node{
+		ID: "http::GET::/v1/a", Kind: graph.KindContract, Name: "http::GET::/v1/a",
+		FilePath: "repoA/api.go", RepoPrefix: "repoA", Language: "contract",
+		Meta: map[string]any{
+			"type": "http", "role": "provider", "symbol_id": "repoA/api.go::A",
+			"line": 1, "confidence": 0.9,
+		},
+	})
+	require.NoError(t, w.SetRepoIndexState(graph.RepoIndexState{
+		RepoPrefix: "repoA", IndexedSHA: "shaA", IndexedAt: 100,
+	}))
+
+	srv := newFollowerServer(t, follower)
+	out := mustJSON(t, call(t, srv.handleSearchText, map[string]any{"query": "func Add"}))
+	require.EqualValues(t, 1, out["count"])
+	out = mustJSON(t, call(t, srv.handleContracts, map[string]any{"action": "list", "all_repos": true}))
+	require.EqualValues(t, 1, out["total"])
+
+	const betaGo = "package b\n\nfunc Beta() int { return 2 }\n"
+	const betaHash = "hash_beta_go"
+	w.AddNode(&graph.Node{
+		ID: "repoB/beta.go", Kind: graph.KindFile, Name: "beta.go",
+		FilePath: "repoB/beta.go", RepoPrefix: "repoB", Language: "go",
+	})
+	w.AddNode(&graph.Node{
+		ID: "repoB/beta.go::Beta", Kind: graph.KindFunction, Name: "Beta",
+		FilePath: "repoB/beta.go", RepoPrefix: "repoB", Language: "go",
+		StartLine: 3, EndLine: 5,
+	})
+	require.NoError(t, w.SetFileMetas("repoB", []graph.FileMetaRow{
+		{FilePath: "repoB/beta.go", ContentHash: betaHash, Size: len(betaGo), NodeCount: 2},
+	}))
+	require.NoError(t, w.PutFileBlobs([]graph.FileBlob{
+		{ContentHash: betaHash, Body: []byte(betaGo), Size: len(betaGo)},
+	}))
+	w.AddNode(&graph.Node{
+		ID: "http::GET::/v1/b", Kind: graph.KindContract, Name: "http::GET::/v1/b",
+		FilePath: "repoB/api.go", RepoPrefix: "repoB", Language: "contract",
+		Meta: map[string]any{
+			"type": "http", "role": "provider", "symbol_id": "repoB/api.go::B",
+			"line": 1, "confidence": 0.9,
+		},
+	})
+	require.NoError(t, w.SetRepoIndexState(graph.RepoIndexState{
+		RepoPrefix: "repoB", IndexedSHA: "shaB", IndexedAt: 200,
+	}))
+
+	out = mustJSON(t, call(t, srv.handleSearchText, map[string]any{"query": "func Beta"}))
+	require.EqualValues(t, 1, out["count"])
+	require.Equal(t, []string{"repoB/beta.go"}, matchPaths(out))
+
+	out = mustJSON(t, call(t, srv.handleSearchText, map[string]any{"query": "package", "repo": "repoA"}))
+	require.EqualValues(t, 1, out["count"])
+	require.Equal(t, []string{"repoA/calc.go"}, matchPaths(out))
+	out = mustJSON(t, call(t, srv.handleSearchText, map[string]any{"query": "package", "repo": "repoB"}))
+	require.EqualValues(t, 1, out["count"])
+	require.Equal(t, []string{"repoB/beta.go"}, matchPaths(out))
+
+	out = mustJSON(t, call(t, srv.handleContracts, map[string]any{"action": "list", "all_repos": true}))
+	require.EqualValues(t, 2, out["total"])
+}

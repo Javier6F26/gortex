@@ -242,9 +242,9 @@ type Server struct {
 	// instead of re-spawning the language server. An entry is recorded after
 	// the first attempt (success or empty) to bound per-query LSP work.
 	refsConfirmed sync.Map // symbolID → struct{}
-	feedback         *feedbackManager
-	notes            *notesManager
-	memories         *memoryManager
+	feedback      *feedbackManager
+	notes         *notesManager
+	memories      *memoryManager
 	// promotedTools is the per-workspace learned tool surface: deferred
 	// tools promoted into the eager surface after use, persisted so the
 	// learning survives daemon restarts (with demotion after disuse). Nil
@@ -438,29 +438,11 @@ type Server struct {
 	// at construction via SetFollowMode; read-only thereafter.
 	followMode bool
 
-	// followSearcher is the lazily-built, blob-backed trigram searcher a
-	// diskless follower uses for search_text (code-source-blobs D7). A
-	// follower has no MultiIndexer, so the disk-backed searchers are
-	// unavailable; this one reads bytes from the store's file_blobs instead.
-	// Built once on first text search and cached for the process life — a v0
-	// snapshot (cache invalidation on writer publish is out of scope; it
-	// self-corrects on follower restart).
-	followSearcherMu   sync.Mutex
-	followSearcher     *trigram.Searcher
-	followSearcherDone bool
-
-	// storeContractReg is the lazily-built contract registry rehydrated
-	// from persisted kind=contract nodes, used as the fallback in
-	// effectiveContractRegistry when no indexer-held registry is
-	// populated (follow mode / a daemon serving a store it did not
-	// index). Built at most once and cached; invalidateStoreContractReg
-	// drops it so a re-analysis (writer) rebuilds it. On a follower,
-	// which never re-analyses in-process, it is a v0 snapshot that
-	// self-corrects on restart — the same freshness model as
-	// followSearcher.
-	storeContractRegMu   sync.Mutex
-	storeContractReg     *contracts.Registry
-	storeContractRegDone bool
+	// Cachés del follower basadas en la generación del store: el índice trigram
+	// para search_text y el registro de contratos. Ambas sirven el snapshot
+	// anterior mientras reconstruyen y se refrescan al cambiar el token.
+	followSearcherCache followCache[*trigram.Searcher]
+	storeContractCache  followCache[*contracts.Registry]
 
 	// toolBudgetOnce / toolBudgetCached memoise the project-size-scaled
 	// exploration-call budget appended to navigation tools' descriptions
@@ -827,7 +809,6 @@ func (ss *sessionState) recordToolPolicy(spec, mode string) {
 	ss.resolvedToolPolicy = nil
 	ss.toolPolicyResolved = false
 }
-
 
 // snapshotClientName returns the captured client name under the
 // session lock. Returns empty when the `initialize` frame hasn't
@@ -2581,36 +2562,29 @@ func (s *Server) effectiveContractRegistry() *contracts.Registry {
 	return s.storeContractRegistry()
 }
 
-// storeContractRegistry lazily rebuilds the contract registry from the
-// store's persisted kind=contract nodes and caches it. Returns nil when
-// the store holds no contract nodes, so the caller's nil check still
-// distinguishes "genuinely no contracts indexed" from "registry not
-// built". See the storeContractReg field for the freshness model.
+// storeContractRegistry rehidrata el registro de contratos desde los nodos
+// kind=contract persistidos y lo cachea con followCache, de modo que un
+// follower lo reconstruye cuando cambia la generación del store. Devuelve nil
+// si no hay contratos, para que el llamador distinga "no hay contratos" de
+// "registro no construido".
 func (s *Server) storeContractRegistry() *contracts.Registry {
-	s.storeContractRegMu.Lock()
-	defer s.storeContractRegMu.Unlock()
-	if s.storeContractRegDone {
-		return s.storeContractReg
-	}
-	s.storeContractRegDone = true // build at most once until invalidated
-	if s.graph == nil {
-		return nil
-	}
-	s.storeContractReg = contracts.LoadRegistryFromGraphAll(s.graph)
-	return s.storeContractReg
+	return s.storeContractCache.get(
+		s.followGenerationToken,
+		func() (*contracts.Registry, error) {
+			if s.graph == nil {
+				return nil, nil
+			}
+			return contracts.LoadRegistryFromGraphAll(s.graph), nil
+		},
+		followRefreshInterval(),
+	)
 }
 
-// invalidateStoreContractRegistry drops the cached store-backed registry
-// so the next effectiveContractRegistry call rebuilds it from the current
-// graph. Called from the re-analysis path (graph_invalidated), so a
-// daemon that re-indexes picks up new / removed contract nodes. A pure
-// follower never re-analyses in-process, so its snapshot persists until
-// restart — matching followSearcher.
+// invalidateStoreContractRegistry invalida el registro cacheado para que la
+// próxima llamada lo reconstruya desde el grafo actual. Se llama desde la ruta
+// de re-análisis (graph_invalidated) del escritor.
 func (s *Server) invalidateStoreContractRegistry() {
-	s.storeContractRegMu.Lock()
-	s.storeContractReg = nil
-	s.storeContractRegDone = false
-	s.storeContractRegMu.Unlock()
+	s.storeContractCache.invalidate()
 }
 
 // storeHasContractNodes reports whether the graph holds at least one

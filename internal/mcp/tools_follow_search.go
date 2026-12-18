@@ -1,8 +1,11 @@
 package mcp
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"regexp/syntax"
+	"strings"
 
 	"github.com/zzet/gortex/internal/astquery"
 	"github.com/zzet/gortex/internal/graph"
@@ -61,65 +64,95 @@ func (b blobFileSource) ReadFile(rel string) ([]byte, error) {
 	return blob.Body, nil
 }
 
-// followBlobHashes enumerates the follower's servable file set once, returning
-// a graph-path → content-hash map and the store's blob reader. ok is false
-// when the backend can't serve blobs (pre-blob schema, non-PG store) or has no
-// indexed files. Cached for the process life alongside the trigram searcher —
-// a v0 snapshot; freshness lags the writer (cache invalidation on publish is
-// out of scope) and self-corrects on follower restart. Caller must NOT hold
-// followSearcherMu.
-func (s *Server) followBlobHashes() (map[string]string, graph.FileBlobReader, bool) {
+var errFollowNoBlobs = errors.New("follow: no indexed file blobs in the store")
+
+// indexedFileGraphPath convierte la ruta relativa guardada en files al path
+// del grafo. Si el fichero no lleva el prefijo de su repo lo anteponemos, para
+// que dos repos con la misma ruta relativa no se pisen en el mapa de blobs.
+func indexedFileGraphPath(r graph.IndexedFileRef) string {
+	p := strings.ReplaceAll(r.FilePath, "\\", "/")
+	if p == "" {
+		return ""
+	}
+	prefix := strings.Trim(r.RepoPrefix, "/")
+	if prefix != "" && p != prefix && !strings.HasPrefix(p, prefix+"/") {
+		p = prefix + "/" + p
+	}
+	return p
+}
+
+func (s *Server) followBlobHashes() (map[string]string, graph.FileBlobReader, error) {
 	lister, ok := s.graph.(graph.IndexedFileBlobLister)
 	if !ok {
-		return nil, nil, false
+		return nil, nil, errFollowNoBlobs
 	}
 	reader, ok := s.graph.(graph.FileBlobReader)
 	if !ok {
-		return nil, nil, false
+		return nil, nil, errFollowNoBlobs
 	}
 	refs, err := lister.IndexedFileBlobs()
-	if err != nil || len(refs) == 0 {
-		return nil, nil, false
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(refs) == 0 {
+		return nil, nil, errFollowNoBlobs
 	}
 	hashes := make(map[string]string, len(refs))
 	for _, r := range refs {
-		if r.FilePath == "" || r.ContentHash == "" {
+		graphPath := indexedFileGraphPath(r)
+		if graphPath == "" || r.ContentHash == "" {
 			continue
 		}
-		if _, seen := hashes[r.FilePath]; !seen {
-			hashes[r.FilePath] = r.ContentHash
+		if _, seen := hashes[graphPath]; !seen {
+			hashes[graphPath] = r.ContentHash
 		}
 	}
 	if len(hashes) == 0 {
-		return nil, nil, false
+		return nil, nil, errFollowNoBlobs
 	}
-	return hashes, reader, true
+	return hashes, reader, nil
 }
 
-// followTrigramSearcher lazily builds and caches the follower's blob-backed
-// trigram searcher. It enumerates every indexed file that has a blob and
-// builds a trigram index reading bytes from file_blobs — so search_text works
-// on a daemon with no working tree. Returns nil when no blobs are servable.
-//
-// The searcher is a v0 snapshot: built once, cached for the process life.
-func (s *Server) followTrigramSearcher() *trigram.Searcher {
-	s.followSearcherMu.Lock()
-	defer s.followSearcherMu.Unlock()
-	if s.followSearcherDone {
-		return s.followSearcher
+// followGenerationToken consulta el token del store si el backend lo soporta;
+// los backends sin generación (o sin grafo) devuelven token vacío y no
+// invalidan la caché.
+func (s *Server) followGenerationToken() (string, error) {
+	if s.graph == nil {
+		return "", nil
 	}
-	s.followSearcherDone = true // build at most once, even on failure
+	if r, ok := s.graph.(graph.StoreGenerationReader); ok {
+		return r.StoreGeneration()
+	}
+	return "", nil
+}
 
-	hashes, reader, ok := s.followBlobHashes()
-	if !ok {
-		return nil
+// buildFollowTrigramSearcher construye el índice trigram a partir de los blobs
+// del store. Devuelve error si no hay blobs servibles o si el build falla, para
+// que followCache conserve el snapshot anterior y reintente.
+func (s *Server) buildFollowTrigramSearcher() (*trigram.Searcher, error) {
+	hashes, reader, err := s.followBlobHashes()
+	if err != nil {
+		return nil, err
 	}
 	paths := make([]string, 0, len(hashes))
 	for p := range hashes {
 		paths = append(paths, p)
 	}
-	s.followSearcher = trigram.BuildFromSource(blobFileSource{reader: reader, hashes: hashes}, paths)
-	return s.followSearcher
+	searcher := trigram.BuildFromSource(blobFileSource{reader: reader, hashes: hashes}, paths)
+	if searcher == nil {
+		return nil, fmt.Errorf("follow: trigram build returned nil")
+	}
+	return searcher, nil
+}
+
+func (s *Server) followTrigramSearcher() *trigram.Searcher {
+	// La caché vigila la generación del store y reconstruye el índice cuando el
+	// escritor publica cambios, sirviendo mientras tanto el índice anterior.
+	return s.followSearcherCache.get(
+		s.followGenerationToken,
+		s.buildFollowTrigramSearcher,
+		followRefreshInterval(),
+	)
 }
 
 // followASTSource returns an astquery.Source that reads a target's bytes from
@@ -127,8 +160,8 @@ func (s *Server) followTrigramSearcher() *trigram.Searcher {
 // search_ast parse diskless on a follower. Returns nil when no blobs are
 // servable, so the caller can fall through to a typed error.
 func (s *Server) followASTSource() func(astquery.Target) ([]byte, error) {
-	hashes, reader, ok := s.followBlobHashes()
-	if !ok {
+	hashes, reader, err := s.followBlobHashes()
+	if err != nil {
 		return nil
 	}
 	return func(t astquery.Target) ([]byte, error) {
