@@ -217,6 +217,13 @@ func (s *Server) filterTextMatchesByResolvedScope(matches []trigram.Match, resol
 // schema has no blobs (a pre-blob writer): text search cannot be served
 // diskless in that state.
 func (s *Server) handleSearchTextFollower(ctx context.Context, req mcp.CallToolRequest, query string) (*mcp.CallToolResult, error) {
+	// En el follower resolvemos el scope igual que en la ruta con disco para
+	// aplicar repo:, path:, workspace: y filtros de grafo antes de recortar.
+	resolved, errResult := s.resolveScope(ctx, req, IntentLocate)
+	if errResult != nil {
+		return errResult, nil
+	}
+
 	searcher := s.followTrigramSearcher()
 	if searcher == nil {
 		return followNoDiskError("search_text (no file blobs in the store)"), nil
@@ -230,22 +237,30 @@ func (s *Server) handleSearchTextFollower(ctx context.Context, req mcp.CallToolR
 		limit = 1000
 	}
 
+	var repoPrefixes []string
+	if s.graph != nil {
+		repoPrefixes = s.graph.RepoPrefixes()
+	}
+	pathFilter := s.resolvePathFilter(req, fieldQuery{})
+	keep := followerSearchKeep(resolved, pathFilter, repoPrefixes)
+
+	// El pre-filtro debe ir dentro del grep: si filtrásemos después, los matches
+	// de otro repo consumirían el limit y podrían dejar la página vacía.
 	var matches []trigram.Match
 	if req.GetBool("regexp", false) {
 		re, err := regexp.Compile(query)
 		if err != nil {
 			return mcp.NewToolResultError("search_text: invalid regexp: " + err.Error()), nil
 		}
-		matches = searcher.GrepRegexp(re, extractRegexLiterals(query), "", limit)
+		matches = searcher.GrepRegexpFiltered(re, extractRegexLiterals(query), "", keep, limit)
 	} else {
-		matches = searcher.Grep(query, limit)
+		matches = searcher.GrepFiltered(query, keep, limit)
 	}
 
-	// Sub-path scoping (no repo prefixes to expand — a follower serves an
-	// unscoped, single-workspace schema).
-	if pathFilter := s.resolvePathFilter(req, fieldQuery{}); len(pathFilter) > 0 {
-		matches = filterTextMatchesByPath(matches, pathFilter, nil)
+	if len(pathFilter) > 0 {
+		matches = filterTextMatchesByPath(matches, pathFilter, repoPrefixes)
 	}
+	matches = s.filterTextMatchesByResolvedScope(matches, resolved)
 	matches = limitTextMatches(matches, limit)
 
 	enriched := s.enrichTextMatches(matches)
@@ -255,7 +270,50 @@ func (s *Server) handleSearchTextFollower(ctx context.Context, req mcp.CallToolR
 		"count":       len(enriched),
 		"served_from": "store",
 	}
-	return s.respondJSONOrTOON(ctx, req, resp)
+	if len(enriched) == 0 && len(resolved.RepoAllow) > 0 {
+		// Si no hubo matches dentro del repo pedido, explicamos el alcance vacío.
+		resp["scope_note"] = scopeZeroNote(resolved, -1)
+	}
+	return s.respondScopedJSONOrTOON(ctx, req, resp, resolved)
+}
+
+// followerSearchKeep construye el predicado de prefiltrado del follower: paths
+// expandidos por repo y allow-list de repos usando el prefijo más específico.
+// Si un path no pertenece a ningún repo conocido lo dejamos pasar para que el
+// post-filtro por grafo decida.
+func followerSearchKeep(resolved ResolvedScope, pathFilter, repoPrefixes []string) func(string) bool {
+	if len(pathFilter) == 0 && len(resolved.RepoAllow) == 0 {
+		return nil
+	}
+	var pathPrefixes []string
+	if len(pathFilter) > 0 {
+		pathPrefixes = expandPathPrefixesWithRepos(normalizePathPrefixes(pathFilter), repoPrefixes)
+	}
+	var repos []string
+	if len(resolved.RepoAllow) > 0 {
+		for _, rp := range repoPrefixes {
+			if rp = strings.Trim(rp, "/"); rp != "" {
+				repos = append(repos, rp)
+			}
+		}
+	}
+	return func(p string) bool {
+		if len(pathPrefixes) > 0 && !pathMatchesAnyPrefix(p, pathPrefixes) {
+			return false
+		}
+		if len(resolved.RepoAllow) > 0 && len(repos) > 0 {
+			best := ""
+			for _, rp := range repos {
+				if (p == rp || strings.HasPrefix(p, rp+"/")) && len(rp) > len(best) {
+					best = rp
+				}
+			}
+			if best != "" {
+				return resolved.RepoAllow[best]
+			}
+		}
+		return true
+	}
 }
 
 // enrichTextMatches decorates every trigram match with its enclosing

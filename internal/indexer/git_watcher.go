@@ -12,6 +12,7 @@ import (
 
 	"github.com/fsnotify/fsnotify"
 	"github.com/zzet/gortex/internal/gitcmd"
+	"github.com/zzet/gortex/internal/graph"
 	"go.uber.org/zap"
 )
 
@@ -88,12 +89,35 @@ func (gw *GitWatcher) Start() error {
 	if err != nil {
 		return fmt.Errorf("resolve .git dir for %s: %w", gw.repoPath, err)
 	}
+	// A linked worktree keeps HEAD in its own gitdir but stores refs and
+	// packed-refs in the shared common dir (commondir). Watching only the
+	// worktree gitdir saw HEAD but missed every refs/heads/<branch>
+	// update, so same-branch commits never triggered a reconcile.
+	// En español: en worktrees enlazados HEAD está en el gitdir propio,
+	// pero refs/heads y packed-refs están en el commondir compartido; se
+	// vigilan ambos para detectar commits en la misma rama.
+	commonDir := resolveCommonGitDir(gitDir)
+	seen := make(map[string]bool)
+	var watchPaths []string
+	addWatch := func(path string) {
+		if path == "" || seen[path] {
+			return
+		}
+		seen[path] = true
+		watchPaths = append(watchPaths, path)
+	}
+	addWatch(filepath.Join(gitDir, "HEAD"))
+	addWatch(filepath.Join(commonDir, "packed-refs"))
+	addWatch(filepath.Join(commonDir, "refs/heads"))
+	if commonDir != gitDir {
+		addWatch(filepath.Join(gitDir, "packed-refs"))
+		addWatch(filepath.Join(gitDir, "refs/heads"))
+	}
 	// HEAD + refs/heads/ cover branch switches and same-branch
 	// commits; packed-refs covers the gc case where loose refs get
 	// packed and moved out of refs/heads. Missing files are not fatal
 	// — a fresh repo may not have packed-refs yet.
-	for _, rel := range []string{"HEAD", "packed-refs", "refs/heads"} {
-		path := filepath.Join(gitDir, rel)
+	for _, path := range watchPaths {
 		if _, err := os.Stat(path); err != nil {
 			continue
 		}
@@ -103,12 +127,45 @@ func (gw *GitWatcher) Start() error {
 		}
 	}
 
-	gw.lastSHA, _ = gw.currentSHA(context.Background())
+	currentSHA, _ := gw.currentSHA(context.Background())
+	seedSHA := gw.persistedIndexedSHA()
 	gw.mu.Lock()
+	if seedSHA != "" {
+		gw.lastSHA = seedSHA
+	} else {
+		gw.lastSHA = currentSHA
+	}
 	gw.loopStarted = true
 	gw.mu.Unlock()
 	go gw.loop()
+	// The row can already be behind HEAD when the watcher starts (a commit
+	// landed during daemon warmup or while the watcher was unavailable).
+	// Seed from the stamped SHA and reconcile immediately instead of
+	// silently adopting the newer HEAD as the baseline.
+	// En español: la semilla de lastSHA sale del SHA sellado; si HEAD ya
+	// avanzó (p. ej. un commit durante el warmup), se programa un
+	// reconcile inmediato en vez de adoptar el HEAD nuevo como base.
+	if seedSHA != "" && currentSHA != "" && seedSHA != currentSHA {
+		gw.scheduleReconcile("index-state drift at start")
+	}
 	return nil
+}
+
+// persistedIndexedSHA returns the commit recorded in repo_index_state for
+// this repo, or "" when the backend has no durable freshness row.
+func (gw *GitWatcher) persistedIndexedSHA() string {
+	if gw.indexer == nil {
+		return ""
+	}
+	r, ok := graph.Store(gw.indexer.graph).(graph.RepoIndexStateReader)
+	if !ok {
+		return ""
+	}
+	st, found, err := r.GetRepoIndexState(gw.indexer.repoPrefix)
+	if err != nil || !found {
+		return ""
+	}
+	return st.IndexedSHA
 }
 
 // Stop halts the watcher. Idempotent — safe whether Start succeeded,
@@ -309,7 +366,7 @@ func (gw *GitWatcher) reconcile(trigger string) {
 	// reflects this commit, but the persisted repo_index_state row is
 	// otherwise written only by a full (re)index — leave it and
 	// `gortex repos` keeps reporting the repo stale after every commit.
-	gw.indexer.reconcileRepoIndexState(gw.repoPath)
+	gw.indexer.reconcileRepoIndexStateAt(gw.repoPath, newSHA)
 
 	gw.logger.Info("git-watcher: reconciled ref change",
 		zap.String("from", oldSHA[:min(len(oldSHA), 12)]),
@@ -523,4 +580,26 @@ func resolveGitDir(repoPath string) (string, error) {
 		dir = filepath.Join(repoPath, dir)
 	}
 	return dir, nil
+}
+
+// resolveCommonGitDir follows a linked worktree's `commondir` file to the
+// shared git directory that owns refs/ and packed-refs. Repos without the
+// file (normal worktrees, submodules) return gitDir unchanged.
+func resolveCommonGitDir(gitDir string) string {
+	data, err := os.ReadFile(filepath.Join(gitDir, "commondir"))
+	if err != nil {
+		return gitDir
+	}
+	dir := strings.TrimSpace(string(data))
+	if dir == "" {
+		return gitDir
+	}
+	if !filepath.IsAbs(dir) {
+		dir = filepath.Join(gitDir, dir)
+	}
+	dir = filepath.Clean(dir)
+	if info, statErr := os.Stat(dir); statErr != nil || !info.IsDir() {
+		return gitDir
+	}
+	return dir
 }

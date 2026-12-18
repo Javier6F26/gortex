@@ -138,6 +138,14 @@ type MultiIndexer struct {
 	// participate in the N5 hot path without daemon restart.
 	onRepoTracked func(prefix, absPath string)
 
+	// onIndexerReplaced se llama cuando migrateLoneUnprefixedRepoCtx
+	// sustituye el Indexer de un repo por uno nuevo con su prefijo. El
+	// watcher de ficheros, el git-watcher y el poller guardan el *Indexer
+	// con el que se construyeron; si no se re-enganchan al sustituto,
+	// cada actualización incremental seguiría creando nodos y rutas sin
+	// prefijo.
+	onIndexerReplaced func(prefix string, idx *Indexer)
+
 	// skipVectorBuild, when set, propagates SetSkipVectorBuild(true) to
 	// every per-repo Indexer this MultiIndexer constructs, so their
 	// buildSearchIndex passes populate only the text index and never
@@ -362,6 +370,16 @@ func (mi *MultiIndexer) SetResolverLSPHelper(h resolver.LSPHelper) {
 func (mi *MultiIndexer) SetOnRepoTracked(fn func(prefix, absPath string)) {
 	mi.mu.Lock()
 	mi.onRepoTracked = fn
+	mi.mu.Unlock()
+}
+
+// SetOnIndexerReplaced registra el callback que se dispara cuando un
+// Indexer se sustituye en caliente (el re-minteo del repo único al pasar a
+// dos repos). MultiWatcher lo usa para reconectar sus watchers vivos al
+// Indexer nuevo; pasar nil lo desengancha.
+func (mi *MultiIndexer) SetOnIndexerReplaced(fn func(prefix string, idx *Indexer)) {
+	mi.mu.Lock()
+	mi.onIndexerReplaced = fn
 	mi.mu.Unlock()
 }
 
@@ -1204,7 +1222,14 @@ func (mi *MultiIndexer) migrateLoneUnprefixedRepoCtx(ctx context.Context) {
 		IsWorktree:    oldMeta.IsWorktree,
 	}
 	mi.indexers[oldPrefix] = idx
+	replacedHook := mi.onIndexerReplaced
 	mi.mu.Unlock()
+
+	// Avisar fuera del lock: el watcher re-engancha su ciclo de vida y
+	// puede consultar el MultiIndexer mientras tanto.
+	if replacedHook != nil {
+		replacedHook(oldPrefix, idx)
+	}
 
 	mi.logger.Info("re-minted lone repo with its prefix for multi-repo mode",
 		zap.String("prefix", oldPrefix), zap.Int("nodes", result.NodeCount))

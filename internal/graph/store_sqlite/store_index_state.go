@@ -24,6 +24,17 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 	return err
 }
 
+// DeleteRepoIndexState borra la fila de frescura de un prefijo. Lo usa la
+// limpieza heredada de MultiIndexer para eliminar la fila obsoleta de
+// prefijo vacío que queda tras re-mintear el repo único; es idempotente si
+// la fila no existe.
+func (s *Store) DeleteRepoIndexState(repoPrefix string) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err := s.db.Exec(`DELETE FROM repo_index_state WHERE repo_prefix = ?`, repoPrefix)
+	return err
+}
+
 // GetRepoIndexState returns the recorded freshness provenance for a repo.
 // The bool is false when no row exists yet (never-indexed / pre-feature).
 func (s *Store) GetRepoIndexState(repoPrefix string) (graph.RepoIndexState, bool, error) {

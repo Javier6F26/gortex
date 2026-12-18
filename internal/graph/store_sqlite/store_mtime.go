@@ -96,6 +96,16 @@ func (s *Store) ReplaceFileMtimes(repoPrefix string, mtimes map[string]int64) er
 	return tx.Commit()
 }
 
+// DeleteFileMtimesForRepo borra los mtimes persistidos de un prefijo. Lo
+// usa la limpieza heredada de MultiIndexer para quitar las filas de prefijo
+// vacío que dejó la identidad anterior del repo único.
+func (s *Store) DeleteFileMtimesForRepo(repoPrefix string) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err := s.db.Exec(`DELETE FROM file_mtimes WHERE repo_prefix = ?`, repoPrefix)
+	return err
+}
+
 // DeleteFileMtimes drops the rows for a set of repo-relative file paths
 // under one repo prefix — the incremental-reindex sibling of
 // ReplaceFileMtimes. The watcher / incremental path calls it when a file is
