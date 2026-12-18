@@ -75,6 +75,17 @@ func (s *Store) DeleteFileMtimes(repoPrefix string, paths []string) error {
 	return err
 }
 
+// DeleteFileMtimesForRepo borra los mtimes persistidos de un prefijo. Lo
+// usa la limpieza heredada de MultiIndexer para quitar las filas de prefijo
+// vacío que dejó la identidad anterior del repo único.
+func (s *Store) DeleteFileMtimesForRepo(repoPrefix string) error {
+	if s.refuseWrite("DeleteFileMtimesForRepo") {
+		return ErrReadOnlyStore
+	}
+	_, err := s.pool.Exec(s.ctx, `DELETE FROM file_mtimes WHERE repo_prefix = $1`, repoPrefix)
+	return err
+}
+
 func (s *Store) LoadFileMtimes(repoPrefix string) map[string]int64 {
 	if repoPrefix == "" {
 		return nil

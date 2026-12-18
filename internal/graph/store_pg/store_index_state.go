@@ -116,6 +116,18 @@ func (s *Store) SetRepoIndexState(st graph.RepoIndexState) error {
 	return err
 }
 
+// DeleteRepoIndexState borra la fila de frescura de un prefijo. Lo usa la
+// limpieza heredada de MultiIndexer para eliminar la fila obsoleta de
+// prefijo vacío que queda tras re-mintear el repo único; es idempotente si
+// la fila no existe.
+func (s *Store) DeleteRepoIndexState(repoPrefix string) error {
+	if s.refuseWrite("DeleteRepoIndexState") {
+		return ErrReadOnlyStore
+	}
+	_, err := s.pool.Exec(s.ctx, `DELETE FROM repo_index_state WHERE repo_prefix = $1`, repoPrefix)
+	return err
+}
+
 // AllRepoIndexStates reads every repo index state.
 func (s *Store) AllRepoIndexStates() ([]graph.RepoIndexState, error) {
 	rows, err := s.pool.Query(s.ctx,

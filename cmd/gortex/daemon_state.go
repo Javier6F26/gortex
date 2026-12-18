@@ -500,6 +500,13 @@ func warmupDaemonState(state *daemonState, logger *zap.Logger, markReady func())
 	}
 	close(jobs)
 	wg.Wait()
+	// Limpiar duplicados sin prefijo que dejaron builds anteriores al
+	// escribir incrementales con la identidad vieja del repo único. Se hace
+	// una vez tras reconciliar todos los repos y solo en modo multi-repo.
+	if cleaned := state.multiIndexer.CleanupLegacyUnprefixedArtifacts(); cleaned > 0 {
+		logger.Info("daemon: cleaned legacy unprefixed artifacts",
+			zap.Int("files", cleaned))
+	}
 	timings.parse = time.Since(phaseStart)
 	timings.filesReindexed = int(filesReindexed.Load())
 	logger.Info("daemon: warmup phase done",
