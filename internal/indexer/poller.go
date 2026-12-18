@@ -278,6 +278,10 @@ func (p *Poller) pollGitHead() bool {
 			}
 		}
 	}
+	// Per-file patches already try to re-stamp; this catch covers the
+	// range where every changed path is non-indexable (docs/config) or
+	// was already applied, so no patch ran for this HEAD move.
+	p.indexer.restampIfCaughtUp(p.rootPath)
 	if p.logger != nil {
 		p.logger.Info("watcher: poller reconciled missed ref change",
 			zap.String("from", oldSHA[:min(len(oldSHA), 12)]),

@@ -161,25 +161,31 @@ func (mw *MultiWatcher) Start() error {
 		wg.Add(1)
 		go func(slot int, prefix string, w *Watcher, rootPath string) {
 			defer wg.Done()
+			res := startResult{prefix: prefix, w: w}
 			if err := w.Start([]string{rootPath}); err != nil {
 				mw.logger.Warn("failed to start watcher for repo",
 					zap.String("prefix", prefix),
 					zap.Error(err),
 				)
-				return
+			} else {
+				res.ok = true
 			}
-			res := startResult{prefix: prefix, w: w, ok: true}
 
 			// Start the .git/HEAD watcher alongside the file watcher.
 			// It's best-effort — repos without a .git dir (uninitialised
-			// worktrees, tarball checkouts) simply skip it.
+			// worktrees, tarball checkouts) simply skip it, but a startup
+			// failure is logged at warn level: silently skipping it used
+			// to leave freshness rows stale with no operator signal.
+			// En español: el GitWatcher es independiente del watcher de
+			// ficheros; se intenta arrancar aunque el otro falle y los
+			// errores se registran como warn, no como debug.
 			if idx := mw.multi.GetIndexer(prefix); idx != nil {
 				gw, err := NewGitWatcher(rootPath, idx, mw.logger.With(zap.String("repo", prefix)))
 				if err != nil {
-					mw.logger.Debug("git-watcher: init failed",
+					mw.logger.Warn("git-watcher: init failed",
 						zap.String("prefix", prefix), zap.Error(err))
 				} else if err := gw.Start(); err != nil {
-					mw.logger.Debug("git-watcher: start failed",
+					mw.logger.Warn("git-watcher: start failed",
 						zap.String("prefix", prefix), zap.Error(err))
 					_ = gw.Stop()
 				} else {
@@ -192,13 +198,15 @@ func (mw *MultiWatcher) Start() error {
 	wg.Wait()
 
 	for _, res := range results {
+		// A GitWatcher is independent of the file watcher, so keep it even
+		// when the per-repo file watcher failed to start.
+		if res.gw != nil {
+			mw.gitWatchers[res.prefix] = res.gw
+		}
 		if !res.ok {
 			continue
 		}
 		mw.started[res.prefix] = true
-		if res.gw != nil {
-			mw.gitWatchers[res.prefix] = res.gw
-		}
 		// Forward events from this watcher and trigger cross-repo resolution.
 		go mw.forwardEvents(res.prefix, res.w)
 	}
@@ -258,6 +266,10 @@ func (mw *MultiWatcher) Stop() error {
 
 	var firstErr error
 	for prefix, w := range mw.watchers {
+		if gw, ok := mw.gitWatchers[prefix]; ok {
+			_ = gw.Stop()
+			delete(mw.gitWatchers, prefix)
+		}
 		// Only stop watchers that were actually started.
 		if !mw.started[prefix] {
 			continue
@@ -268,9 +280,6 @@ func (mw *MultiWatcher) Stop() error {
 				zap.String("prefix", prefix),
 				zap.Error(err),
 			)
-		}
-		if gw, ok := mw.gitWatchers[prefix]; ok {
-			_ = gw.Stop()
 		}
 	}
 
@@ -418,8 +427,13 @@ func (mw *MultiWatcher) AddRepo(repoPrefix string, cfg config.WatchConfig) error
 			if err := gw.Start(); err == nil {
 				mw.gitWatchers[repoPrefix] = gw
 			} else {
+				mw.logger.Warn("git-watcher: start failed",
+					zap.String("prefix", repoPrefix), zap.Error(err))
 				_ = gw.Stop()
 			}
+		} else {
+			mw.logger.Warn("git-watcher: init failed",
+				zap.String("prefix", repoPrefix), zap.Error(err))
 		}
 	}
 
