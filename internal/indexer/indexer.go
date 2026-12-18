@@ -2148,6 +2148,20 @@ func clampParseWeight(size, budget int64) int64 {
 func (idx *Indexer) IndexCtx(ctx context.Context, root string) (result *IndexResult, retErr error) {
 	start := time.Now()
 	reporter := progress.FromContext(ctx)
+	// Freshness provenance (file mtimes + repo_index_state) is deferred
+	// until after the graph has actually been persisted: the shadow-swap
+	// and bulk-loader defers below flush when IndexCtx returns, and this
+	// defer runs after them (LIFO). A failed FlushBulk sets retErr, so
+	// neither the mtimes nor the stamped row is written for a partial graph.
+	// En español: la procedencia (mtimes y repo_index_state) se persiste
+	// solo después de que FlushBulk confirme el grafo; si falla, no queda
+	// una fila de frescura ni mtimes de datos que nunca llegaron a disco.
+	var persistAfterFlush func()
+	defer func() {
+		if retErr == nil && persistAfterFlush != nil {
+			persistAfterFlush()
+		}
+	}()
 
 	// Cold/full-index GC tuning: raise the GC percent window and install a
 	// cgroup-aware soft memory limit for the duration of the index, then
@@ -2999,7 +3013,10 @@ func (idx *Indexer) IndexCtx(ctx context.Context, root string) (result *IndexRes
 	// restart reconcile then detects them as phantom deletions on every
 	// restart — forcing a full re-track that never converges. Prefer the
 	// replace capability; fall back to upsert for backends without it.
-	if len(mtimeSnapshot) > 0 {
+	persistMtimes := func() {
+		if len(mtimeSnapshot) == 0 {
+			return
+		}
 		var perr error
 		persisted := false
 		if r, ok := mtimeTarget.(graph.FileMtimeReplacer); ok {
@@ -3232,7 +3249,11 @@ func (idx *Indexer) IndexCtx(ctx context.Context, root string) (result *IndexRes
 	idx.indexGen.Add(1) // invalidate the trigram search cache
 
 	nodes, edges := idx.repoNodeEdgeCount()
-	idx.persistRepoIndexState(diskTarget, absRoot, workspaceFP, nodes, edges)
+	stateSHA, stateDirty := repoHeadAndDirty(absRoot)
+	persistAfterFlush = func() {
+		persistMtimes()
+		idx.persistRepoIndexStateValues(diskTarget, stateSHA, stateDirty, workspaceFP, nodes, edges)
+	}
 	result = &IndexResult{
 		NodeCount:        nodes,
 		EdgeCount:        edges,
@@ -4982,6 +5003,7 @@ func (idx *Indexer) IncrementalReindexPaths(root string, paths []string) (*Index
 	if result.StaleFileCount > 0 {
 		idx.reparsedThisRun.Store(true)
 	}
+	idx.restampIfCaughtUp(absRoot)
 	return result, nil
 }
 
@@ -5232,6 +5254,7 @@ func (idx *Indexer) IncrementalReindex(root string) (*IndexResult, error) {
 	if result.StaleFileCount > 0 {
 		idx.reparsedThisRun.Store(true)
 	}
+	idx.restampIfCaughtUp(absRoot)
 	return result, nil
 }
 

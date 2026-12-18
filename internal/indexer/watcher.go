@@ -914,6 +914,7 @@ func (w *Watcher) drainStorm() {
 		w.patchGraphNoResolve(path, kind)
 	}
 	w.indexer.ResolveAll()
+	w.indexer.restampIfCaughtUp(w.indexer.rootPath)
 
 	w.logger.Info("watcher: storm drain complete",
 		zap.Int("paths", len(batch)),
@@ -1141,6 +1142,9 @@ func (w *Watcher) patchGraph(path string, kind ChangeKind) {
 		zap.Int("edges-", edgesRemoved),
 		zap.Int64("ms", ev.DurationMs),
 	)
+	// En español: tras parchear el grafo, si el commit ya está aplicado
+	// por completo se re-sella repo_index_state sin esperar al git-watcher.
+	w.indexer.restampIfCaughtUp(w.indexer.rootPath)
 }
 
 // countFileEdges counts the edges incident to the given file nodes:
@@ -1402,6 +1406,7 @@ func (w *Watcher) recordInertModify(path, relPath string, symbols []*graph.Node,
 		zap.String("file", path),
 		zap.Int64("ms", ev.DurationMs),
 	)
+	w.indexer.restampIfCaughtUp(w.indexer.rootPath)
 }
 
 // snapshotSymbols returns a deep copy of the symbols for a file, preserving
