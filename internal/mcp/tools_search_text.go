@@ -217,7 +217,7 @@ func (s *Server) filterTextMatchesByResolvedScope(matches []trigram.Match, resol
 // schema has no blobs (a pre-blob writer): text search cannot be served
 // diskless in that state.
 func (s *Server) handleSearchTextFollower(ctx context.Context, req mcp.CallToolRequest, query string) (*mcp.CallToolResult, error) {
-	searcher := s.followTrigramSearcher()
+	searcher := s.followContentSearcher()
 	if searcher == nil {
 		return followNoDiskError("search_text (no file blobs in the store)"), nil
 	}
@@ -236,9 +236,9 @@ func (s *Server) handleSearchTextFollower(ctx context.Context, req mcp.CallToolR
 		if err != nil {
 			return mcp.NewToolResultError("search_text: invalid regexp: " + err.Error()), nil
 		}
-		matches = searcher.GrepRegexp(re, extractRegexLiterals(query), "", limit)
+		matches = searcher.GrepRegexp(ctx, re, extractRegexLiterals(query), limit)
 	} else {
-		matches = searcher.Grep(query, limit)
+		matches = searcher.Grep(ctx, query, limit)
 	}
 
 	// Sub-path scoping (no repo prefixes to expand — a follower serves an

@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"slices"
 	"sort"
 
 	"github.com/zzet/gortex/internal/astquery"
@@ -16,41 +17,13 @@ import (
 
 // buildFileSymbolIndex returns one fileSymbolIndex per Target's graph
 // path. Building all indexes up-front (instead of lazily on first
-// match) is fine because the cost is one graph pass per file's
-// symbol list, and the alternative — locking inside the worker pool
-// hot path — is worse for parallel runs.
+// match) avoids locking inside the worker pool hot path.
 func (s *Server) buildFileSymbolIndex(targets []astquery.Target) map[string]*fileSymbolIndex {
-	if s.graph == nil {
-		return nil
-	}
 	wanted := make(map[string]struct{}, len(targets))
 	for _, t := range targets {
 		wanted[t.GraphPath] = struct{}{}
 	}
-	out := make(map[string]*fileSymbolIndex, len(wanted))
-	for _, n := range s.graph.AllNodes() {
-		if _, ok := wanted[n.FilePath]; !ok {
-			continue
-		}
-		// Functions, methods, closures are the meaningful
-		// "enclosing scope" candidates. KindType (struct/class)
-		// is included too so a match in a class-body declaration
-		// still gets a symbol_id (e.g. a Java field that's
-		// flagged by string-equality detection).
-		switch n.Kind {
-		case graph.KindFunction, graph.KindMethod, graph.KindClosure, graph.KindType, graph.KindInterface:
-			idx := out[n.FilePath]
-			if idx == nil {
-				idx = &fileSymbolIndex{}
-				out[n.FilePath] = idx
-			}
-			idx.add(n)
-		}
-	}
-	for _, idx := range out {
-		idx.finalise()
-	}
-	return out
+	return s.buildFileSymbolIndexForPaths(wanted)
 }
 
 // fileSymbolIndex is the per-file lookup used by the SymbolLookup
@@ -206,23 +179,46 @@ func (s *Server) buildFileSymbolIndexForPaths(paths map[string]struct{}) map[str
 		return nil
 	}
 	out := make(map[string]*fileSymbolIndex, len(paths))
-	for _, n := range s.graph.AllNodes() {
+	for _, n := range s.enclosingNodes(paths) {
 		if _, ok := paths[n.FilePath]; !ok {
 			continue
 		}
-		switch n.Kind {
-		case graph.KindFunction, graph.KindMethod, graph.KindClosure,
-			graph.KindType, graph.KindInterface:
-			idx := out[n.FilePath]
-			if idx == nil {
-				idx = &fileSymbolIndex{}
-				out[n.FilePath] = idx
-			}
-			idx.add(n)
+		idx := out[n.FilePath]
+		if idx == nil {
+			idx = &fileSymbolIndex{}
+			out[n.FilePath] = idx
 		}
+		idx.add(n)
 	}
 	for _, idx := range out {
 		idx.finalise()
+	}
+	return out
+}
+
+// enclosingKinds are the node kinds that count as an enclosing scope. Types are
+// included so a match in a class body still resolves to a symbol.
+var enclosingKinds = []graph.NodeKind{
+	graph.KindFunction, graph.KindMethod, graph.KindClosure,
+	graph.KindType, graph.KindInterface,
+}
+
+// enclosingNodes returns the enclosing-scope candidates of paths. A backend with
+// NodesInFilesByKind answers from its file index; AllNodes would materialise the
+// whole node table on every call.
+func (s *Server) enclosingNodes(paths map[string]struct{}) []*graph.Node {
+	if finder, ok := s.graph.(graph.NodesInFilesByKindFinder); ok {
+		files := make([]string, 0, len(paths))
+		for p := range paths {
+			files = append(files, p)
+		}
+		return finder.NodesInFilesByKind(files, enclosingKinds)
+	}
+	var out []*graph.Node
+	for _, n := range s.graph.AllNodes() {
+		if slices.Contains(enclosingKinds, n.Kind) {
+			out = append(out, n)
+		}
 	}
 	return out
 }

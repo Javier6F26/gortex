@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/mark3labs/mcp-go/mcp"
@@ -260,6 +261,31 @@ func TestFollower_SearchText_Diskless(t *testing.T) {
 	// Regex.
 	out = mustJSON(t, call(t, srv.handleSearchText, map[string]any{"query": `func \w+\(`, "regexp": true}))
 	require.EqualValues(t, 1, out["count"])
+}
+
+// A running follower serves the content the writer published after the search
+// index was built, once the refresh interval has passed.
+func TestFollower_SearchText_PicksUpPublishedContent(t *testing.T) {
+	store, dsn, schema := seedFollower(t)
+	srv := newFollowerServer(t, store)
+	count := func(q string) any {
+		return mustJSON(t, call(t, srv.handleSearchText, map[string]any{"query": q}))["count"]
+	}
+	require.EqualValues(t, 1, count("func Add"))
+
+	writer, err := store_pg.Open(context.Background(), store_pg.Config{DSN: dsn, Schema: schema})
+	require.NoError(t, err)
+	defer func() { _ = writer.Close() }()
+	body := "package calc\n\nfunc Subtract() {}\n"
+	require.NoError(t, writer.PutFileBlobs([]graph.FileBlob{{ContentHash: "h2", Body: []byte(body), Size: len(body)}}))
+	require.NoError(t, writer.SetFileMetas("repoA", []graph.FileMetaRow{
+		{FilePath: "repoA/calc.go", ContentHash: "h2", Size: len(body), NodeCount: 2},
+	}))
+
+	require.EqualValues(t, 0, count("func Subtract"))
+	srv.followSearcherAt = time.Now().Add(-2 * followSearchRefreshInterval)
+	require.EqualValues(t, 1, count("func Subtract"))
+	require.EqualValues(t, 0, count("func Add"))
 }
 
 // search_ast on a follower parses from blob bytes, no disk (task 5.6).

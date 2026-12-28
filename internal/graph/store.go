@@ -1331,6 +1331,12 @@ type FileBlobReader interface {
 	GetFileBlobByHash(hash string) (FileBlob, bool)
 }
 
+// FileBlobStreamer reads many blobs without holding them all in memory: fn runs
+// once per stored hash, in any order, and body is only valid during the call.
+type FileBlobStreamer interface {
+	StreamFileBlobs(hashes []string, fn func(hash string, body []byte)) error
+}
+
 // IndexedFileRef names one indexed file and the content hash of its stored
 // bytes. Returned by IndexedFileBlobLister so a diskless follower can build
 // its text / structural search over the exact file set it can serve.

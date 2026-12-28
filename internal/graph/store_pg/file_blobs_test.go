@@ -191,3 +191,39 @@ func TestContentByFile_OrdinalOrder(t *testing.T) {
 		}
 	}
 }
+
+// StreamFileBlobs delivers every stored hash once across chunk boundaries and
+// skips hashes with no blob.
+func TestStreamFileBlobs_DeliversEachBlobOnce(t *testing.T) {
+	skipIfNoPG(t)
+	dsn, schema := createTestSchema(t)
+	st := openHardenStore(t, store_pg.Config{DSN: dsn, Schema: schema})
+
+	var blobs []graph.FileBlob
+	hashes := []string{"missing"}
+	for i := range 600 {
+		h := fmt.Sprintf("h%d", i)
+		blobs = append(blobs, graph.FileBlob{ContentHash: h, Body: []byte("body " + h), Size: 5 + len(h)})
+		hashes = append(hashes, h)
+	}
+	if err := st.PutFileBlobs(blobs); err != nil {
+		t.Fatalf("PutFileBlobs: %v", err)
+	}
+	seen := map[string]int{}
+	if err := st.StreamFileBlobs(hashes, func(hash string, body []byte) {
+		if string(body) != "body "+hash {
+			t.Errorf("body of %s = %q", hash, body)
+		}
+		seen[hash]++
+	}); err != nil {
+		t.Fatalf("StreamFileBlobs: %v", err)
+	}
+	if len(seen) != len(blobs) {
+		t.Errorf("delivered %d hashes, want %d", len(seen), len(blobs))
+	}
+	for h, n := range seen {
+		if n != 1 {
+			t.Errorf("%s delivered %d times", h, n)
+		}
+	}
+}

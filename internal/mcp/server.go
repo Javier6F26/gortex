@@ -442,12 +442,11 @@ type Server struct {
 	// diskless follower uses for search_text (code-source-blobs D7). A
 	// follower has no MultiIndexer, so the disk-backed searchers are
 	// unavailable; this one reads bytes from the store's file_blobs instead.
-	// Built once on first text search and cached for the process life — a v0
-	// snapshot (cache invalidation on writer publish is out of scope; it
-	// self-corrects on follower restart).
-	followSearcherMu   sync.Mutex
-	followSearcher     *trigram.Searcher
-	followSearcherDone bool
+	// Built on the first text search and refreshed with the writer's changes at
+	// most once per followSearchRefreshInterval.
+	followSearcherMu sync.Mutex
+	followSearcher   *trigram.ContentSearcher
+	followSearcherAt time.Time
 
 	// storeContractReg is the lazily-built contract registry rehydrated
 	// from persisted kind=contract nodes, used as the fallback in

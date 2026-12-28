@@ -3,6 +3,7 @@ package mcp
 import (
 	"os"
 	"regexp/syntax"
+	"time"
 
 	"github.com/zzet/gortex/internal/astquery"
 	"github.com/zzet/gortex/internal/graph"
@@ -38,36 +39,10 @@ func extractRegexLiterals(pattern string) []string {
 	return out
 }
 
-// blobFileSource is the blob-backed trigram.FileSource used by a diskless
-// follower: it maps a forward-slash graph path to the content hash captured
-// at build time and reads the byte-exact blob from the store. A path with no
-// captured hash (or a missing blob) reads as os.ErrNotExist, so the file is
-// left unindexed / unscanned exactly like an unreadable disk file.
-type blobFileSource struct {
-	reader graph.FileBlobReader
-	hashes map[string]string // graph path -> content_hash
-}
-
-// ReadFile returns the indexed bytes for rel via its content hash.
-func (b blobFileSource) ReadFile(rel string) ([]byte, error) {
-	hash, ok := b.hashes[rel]
-	if !ok {
-		return nil, os.ErrNotExist
-	}
-	blob, found := b.reader.GetFileBlobByHash(hash)
-	if !found {
-		return nil, os.ErrNotExist
-	}
-	return blob.Body, nil
-}
-
 // followBlobHashes enumerates the follower's servable file set once, returning
 // a graph-path → content-hash map and the store's blob reader. ok is false
 // when the backend can't serve blobs (pre-blob schema, non-PG store) or has no
-// indexed files. Cached for the process life alongside the trigram searcher —
-// a v0 snapshot; freshness lags the writer (cache invalidation on publish is
-// out of scope) and self-corrects on follower restart. Caller must NOT hold
-// followSearcherMu.
+// indexed files.
 func (s *Server) followBlobHashes() (map[string]string, graph.FileBlobReader, bool) {
 	lister, ok := s.graph.(graph.IndexedFileBlobLister)
 	if !ok {
@@ -96,30 +71,72 @@ func (s *Server) followBlobHashes() (map[string]string, graph.FileBlobReader, bo
 	return hashes, reader, true
 }
 
-// followTrigramSearcher lazily builds and caches the follower's blob-backed
-// trigram searcher. It enumerates every indexed file that has a blob and
-// builds a trigram index reading bytes from file_blobs — so search_text works
-// on a daemon with no working tree. Returns nil when no blobs are servable.
-//
-// The searcher is a v0 snapshot: built once, cached for the process life.
-func (s *Server) followTrigramSearcher() *trigram.Searcher {
-	s.followSearcherMu.Lock()
-	defer s.followSearcherMu.Unlock()
-	if s.followSearcherDone {
-		return s.followSearcher
-	}
-	s.followSearcherDone = true // build at most once, even on failure
+// followSearchRefreshInterval bounds how often a search re-reads the indexed
+// file list to pick up what the writer published.
+const followSearchRefreshInterval = time.Minute
 
-	hashes, reader, ok := s.followBlobHashes()
-	if !ok {
+// blobContentSource adapts the store's file_blobs to trigram.ContentSource.
+type blobContentSource struct {
+	graph.FileBlobReader
+	streamer graph.FileBlobStreamer
+}
+
+func (b blobContentSource) ReadContent(hash string) ([]byte, bool) {
+	blob, ok := b.GetFileBlobByHash(hash)
+	return blob.Body, ok
+}
+
+func (b blobContentSource) StreamContent(hashes []string, fn func(string, []byte)) error {
+	return b.streamer.StreamFileBlobs(hashes, fn)
+}
+
+// followContentSearcher returns the follower's blob-backed searcher, building
+// it on the first call and refreshing it with the writer's changes at most once
+// per followSearchRefreshInterval. Only the first build blocks callers; a failed
+// refresh keeps serving the previous file set. Returns nil when no blobs are
+// servable.
+func (s *Server) followContentSearcher() *trigram.ContentSearcher {
+	s.followSearcherMu.Lock()
+	searcher := s.followSearcher
+	if searcher != nil {
+		stale := time.Since(s.followSearcherAt) >= followSearchRefreshInterval
+		if stale {
+			s.followSearcherAt = time.Now()
+		}
+		s.followSearcherMu.Unlock()
+		if stale {
+			if refs, ok := s.followContentRefs(); ok {
+				_ = searcher.Refresh(refs)
+			}
+		}
+		return searcher
+	}
+	defer s.followSearcherMu.Unlock()
+
+	reader, okReader := s.graph.(graph.FileBlobReader)
+	streamer, okStreamer := s.graph.(graph.FileBlobStreamer)
+	refs, okRefs := s.followContentRefs()
+	if !okReader || !okStreamer || !okRefs {
 		return nil
 	}
-	paths := make([]string, 0, len(hashes))
-	for p := range hashes {
-		paths = append(paths, p)
+	searcher = trigram.NewContentSearcher(blobContentSource{reader, streamer})
+	if err := searcher.Refresh(refs); err != nil {
+		return nil
 	}
-	s.followSearcher = trigram.BuildFromSource(blobFileSource{reader: reader, hashes: hashes}, paths)
-	return s.followSearcher
+	s.followSearcher, s.followSearcherAt = searcher, time.Now()
+	return searcher
+}
+
+func (s *Server) followContentRefs() ([]trigram.ContentRef, bool) {
+	hashes, _, ok := s.followBlobHashes()
+	if !ok {
+		return nil, false
+	}
+	refs := make([]trigram.ContentRef, 0, len(hashes))
+	for path, hash := range hashes {
+		refs = append(refs, trigram.ContentRef{Path: path, Hash: hash})
+	}
+	return refs, true
 }
 
 // followASTSource returns an astquery.Source that reads a target's bytes from

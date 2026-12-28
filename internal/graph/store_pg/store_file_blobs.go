@@ -2,8 +2,11 @@ package store_pg
 
 import (
 	"errors"
+	"maps"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/zzet/gortex/internal/graph"
 )
 
@@ -15,6 +18,7 @@ var (
 	_ graph.FileBlobWriter        = (*Store)(nil)
 	_ graph.FileBlobReader        = (*Store)(nil)
 	_ graph.IndexedFileBlobLister = (*Store)(nil)
+	_ graph.FileBlobStreamer      = (*Store)(nil)
 )
 
 // IndexedFileBlobs returns every indexed file that has a stored blob (joined
@@ -149,4 +153,46 @@ func (s *Store) GetFileBlobByHash(hash string) (graph.FileBlob, bool) {
 		return nil
 	})
 	return blob, found
+}
+
+const blobStreamChunk = 256
+
+// StreamFileBlobs reads the blobs of hashes in chunks, one row in memory at a
+// time. A chunk that fails midway is retried without repeating delivered rows.
+func (s *Store) StreamFileBlobs(hashes []string, fn func(hash string, body []byte)) error {
+	for chunk := range slices.Chunk(hashes, blobStreamChunk) {
+		pending := make(map[string]struct{}, len(chunk))
+		for _, h := range chunk {
+			pending[h] = struct{}{}
+		}
+		var qerr error
+		s.withReadRetry("StreamFileBlobs", func() error {
+			qerr = s.streamBlobChunk(pending, fn)
+			return qerr
+		})
+		if qerr != nil {
+			return qerr
+		}
+	}
+	return nil
+}
+
+func (s *Store) streamBlobChunk(pending map[string]struct{}, fn func(hash string, body []byte)) error {
+	rows, err := s.pool.Query(s.ctx,
+		`SELECT content_hash, body FROM file_blobs WHERE content_hash = ANY($1)`,
+		slices.Collect(maps.Keys(pending)))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var hash string
+		var body pgtype.DriverBytes
+		if err := rows.Scan(&hash, &body); err != nil {
+			return err
+		}
+		fn(hash, body)
+		delete(pending, hash)
+	}
+	return rows.Err()
 }
