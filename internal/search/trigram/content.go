@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 // ContentRef names one searchable path and the hash of its bytes.
@@ -78,7 +79,16 @@ func clipLine(text string, at int) string {
 		return text
 	}
 	start := max(0, min(at-lineTextAhead, len(text)-maxLineText))
-	return strings.ToValidUTF8(strings.Clone(text[start:start+maxLineText]), "")
+	end := start + maxLineText
+	// Move both cuts to a rune boundary. A rune has at most three continuation
+	// bytes; more than that is not UTF-8, and the cut stays near where it was.
+	for i := 0; i < utf8.UTFMax-1 && start > 0 && !utf8.RuneStart(text[start]); i++ {
+		start++
+	}
+	for i := 0; i < utf8.UTFMax-1 && end < len(text) && !utf8.RuneStart(text[end]); i++ {
+		end--
+	}
+	return strings.Clone(text[start:end])
 }
 
 // NewContentSearcher returns an empty searcher; call Refresh to fill it.

@@ -444,9 +444,10 @@ type Server struct {
 	// unavailable; this one reads bytes from the store's file_blobs instead.
 	// Built on the first text search and refreshed with the writer's changes at
 	// most once per followSearchRefreshInterval.
-	followSearcherMu sync.Mutex
-	followSearcher   *trigram.ContentSearcher
-	followSearcherAt time.Time
+	followSearcherMu         sync.Mutex
+	followSearcher           *trigram.ContentSearcher
+	followSearcherAt         time.Time
+	followSearcherRefreshing bool
 
 	// storeContractReg is the lazily-built contract registry rehydrated
 	// from persisted kind=contract nodes, used as the fallback in
@@ -2604,7 +2605,7 @@ func (s *Server) storeContractRegistry() *contracts.Registry {
 // graph. Called from the re-analysis path (graph_invalidated), so a
 // daemon that re-indexes picks up new / removed contract nodes. A pure
 // follower never re-analyses in-process, so its snapshot persists until
-// restart — matching followSearcher.
+// restart.
 func (s *Server) invalidateStoreContractRegistry() {
 	s.storeContractRegMu.Lock()
 	s.storeContractReg = nil

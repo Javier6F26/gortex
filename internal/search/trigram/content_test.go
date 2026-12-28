@@ -2,12 +2,14 @@ package trigram
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"reflect"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -126,4 +128,132 @@ func TestContentSearcher_ClipsVeryLongLines(t *testing.T) {
 		!strings.Contains(got[0].Text, "needle") || !strings.Contains(line, got[0].Text) {
 		t.Errorf("Grep = %v", got)
 	}
+}
+
+// Clipping must not drop the bytes of a line in a legacy encoding: they are part
+// of the text, and a short line reports them untouched.
+func TestContentSearcher_ClipKeepsInvalidBytesInsideTheWindow(t *testing.T) {
+	line := strings.Repeat("ñ", 500) + "caf\xe9 needle" + strings.Repeat("ñ", 500)
+	s := NewContentSearcher(memContent{"h": line})
+	if err := s.Refresh([]ContentRef{{Path: "min.js", Hash: "h"}}); err != nil {
+		t.Fatal(err)
+	}
+	got := s.Grep(context.Background(), "needle", 0)
+	if len(got) != 1 || !strings.Contains(got[0].Text, "caf\xe9 needle") {
+		t.Fatalf("Grep = %v", got)
+	}
+	if text := strings.Replace(got[0].Text, "\xe9", "", 1); strings.ToValidUTF8(text, "?") != text {
+		t.Errorf("the window splits a rune: %q", got[0].Text)
+	}
+}
+
+// failingContent fails after delivering the first n bodies of a stream.
+type failingContent struct {
+	memContent
+	n int
+}
+
+func (f *failingContent) StreamContent(hashes []string, fn func(string, []byte)) error {
+	if f.n < 0 {
+		return f.memContent.StreamContent(hashes, fn)
+	}
+	_ = f.memContent.StreamContent(hashes[:min(f.n, len(hashes))], fn)
+	return errors.New("connection lost")
+}
+
+func TestContentSearcher_FailedRefreshKeepsThePreviousSet(t *testing.T) {
+	src := &failingContent{memContent: memContent{"a": "needle a\n", "b": "needle b\n", "c": "needle c\n"}, n: -1}
+	s := NewContentSearcher(src)
+	if err := s.Refresh([]ContentRef{{Path: "a.go", Hash: "a"}}); err != nil {
+		t.Fatal(err)
+	}
+	next := []ContentRef{{Path: "b.go", Hash: "b"}, {Path: "c.go", Hash: "c"}}
+	paths := func() (out []string) {
+		for _, m := range s.Grep(context.Background(), "needle", 0) {
+			out = append(out, m.Path)
+		}
+		return out
+	}
+	src.n = 1
+	if err := s.Refresh(next); err == nil {
+		t.Fatal("Refresh hid the read error")
+	}
+	if got := paths(); !slices.Equal(got, []string{"a.go"}) {
+		t.Errorf("after a failed refresh: %v", got)
+	}
+	src.n = -1
+	if err := s.Refresh(next); err != nil {
+		t.Fatal(err)
+	}
+	if got := paths(); !slices.Equal(got, []string{"b.go", "c.go"}) {
+		t.Errorf("after the retry: %v", got)
+	}
+}
+
+func TestContentSearcher_MissingContentIsRetried(t *testing.T) {
+	content := memContent{"a": "needle\n"}
+	s := NewContentSearcher(content)
+	refs := []ContentRef{{Path: "a.go", Hash: "a"}, {Path: "b.go", Hash: "b"}}
+	for want := 1; want <= 2; want++ {
+		if err := s.Refresh(refs); err != nil {
+			t.Fatal(err)
+		}
+		if got := s.Grep(context.Background(), "needle", 0); len(got) != want {
+			t.Errorf("Grep = %v, want %d matches", got, want)
+		}
+		content["b"] = "needle\n"
+	}
+}
+
+// Every search must see one consistent file set while refreshes, including the
+// ones that rebuild the index, run beside it. Meant for the race detector.
+func TestContentSearcher_SearchesDuringRefresh(t *testing.T) {
+	content := memContent{}
+	generation := func(g int) (refs []ContentRef) {
+		for i := range 20 {
+			refs = append(refs, ContentRef{Path: fmt.Sprintf("f%02d.go", i), Hash: fmt.Sprintf("g%d-%d", g, i)})
+		}
+		return refs
+	}
+	for g := range 30 {
+		for i, r := range generation(g) {
+			content[r.Hash] = fmt.Sprintf("needle gen%d file%d\n", g, i)
+		}
+	}
+	s := NewContentSearcher(content)
+	if err := s.Refresh(generation(0)); err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				got := s.Grep(context.Background(), "needle", 0)
+				if len(got) != 20 {
+					t.Errorf("%d matches, want 20", len(got))
+					return
+				}
+				gen := strings.Fields(got[0].Text)[1]
+				for _, m := range got {
+					if !strings.Contains(m.Text, gen+" ") {
+						t.Errorf("mixed generations: %q and %q", got[0].Text, m.Text)
+						return
+					}
+				}
+			}
+		})
+	}
+	for g := 1; g < 30; g++ {
+		if err := s.Refresh(generation(g)); err != nil {
+			t.Error(err)
+		}
+	}
+	close(stop)
+	wg.Wait()
 }

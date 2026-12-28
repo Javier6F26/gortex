@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"errors"
 	"os"
 	"regexp/syntax"
 	"time"
@@ -39,22 +40,25 @@ func extractRegexLiterals(pattern string) []string {
 	return out
 }
 
+// errNoFollowBlobs means the store holds nothing a follower can search: the
+// backend can't serve blobs (pre-blob schema, non-PG store) or has no indexed
+// files. Any other error is a failed read, worth retrying.
+var errNoFollowBlobs = errors.New("no file blobs in the store")
+
 // followBlobHashes enumerates the follower's servable file set once, returning
-// a graph-path → content-hash map and the store's blob reader. ok is false
-// when the backend can't serve blobs (pre-blob schema, non-PG store) or has no
-// indexed files.
-func (s *Server) followBlobHashes() (map[string]string, graph.FileBlobReader, bool) {
+// a graph-path → content-hash map and the store's blob reader.
+func (s *Server) followBlobHashes() (map[string]string, graph.FileBlobReader, error) {
 	lister, ok := s.graph.(graph.IndexedFileBlobLister)
 	if !ok {
-		return nil, nil, false
+		return nil, nil, errNoFollowBlobs
 	}
 	reader, ok := s.graph.(graph.FileBlobReader)
 	if !ok {
-		return nil, nil, false
+		return nil, nil, errNoFollowBlobs
 	}
 	refs, err := lister.IndexedFileBlobs()
-	if err != nil || len(refs) == 0 {
-		return nil, nil, false
+	if err != nil {
+		return nil, nil, err
 	}
 	hashes := make(map[string]string, len(refs))
 	for _, r := range refs {
@@ -66,9 +70,9 @@ func (s *Server) followBlobHashes() (map[string]string, graph.FileBlobReader, bo
 		}
 	}
 	if len(hashes) == 0 {
-		return nil, nil, false
+		return nil, nil, errNoFollowBlobs
 	}
-	return hashes, reader, true
+	return hashes, reader, nil
 }
 
 // followSearchRefreshInterval bounds how often a search re-reads the indexed
@@ -92,51 +96,66 @@ func (b blobContentSource) StreamContent(hashes []string, fn func(string, []byte
 
 // followContentSearcher returns the follower's blob-backed searcher, building
 // it on the first call and refreshing it with the writer's changes at most once
-// per followSearchRefreshInterval. Only the first build blocks callers; a failed
-// refresh keeps serving the previous file set. Returns nil when no blobs are
-// servable.
-func (s *Server) followContentSearcher() *trigram.ContentSearcher {
+// per followSearchRefreshInterval. Only the first build blocks callers; during a
+// refresh the others keep the previous file set, and so does everybody after a
+// failed one. A failed build is not kept, so the next call tries again.
+func (s *Server) followContentSearcher() (*trigram.ContentSearcher, error) {
 	s.followSearcherMu.Lock()
 	searcher := s.followSearcher
-	if searcher != nil {
-		stale := time.Since(s.followSearcherAt) >= followSearchRefreshInterval
-		if stale {
-			s.followSearcherAt = time.Now()
-		}
-		s.followSearcherMu.Unlock()
-		if stale {
-			if refs, ok := s.followContentRefs(); ok {
-				_ = searcher.Refresh(refs)
-			}
-		}
-		return searcher
+	if searcher == nil {
+		defer s.followSearcherMu.Unlock()
+		return s.buildFollowSearcher()
 	}
-	defer s.followSearcherMu.Unlock()
+	refresh := !s.followSearcherRefreshing && time.Since(s.followSearcherAt) >= followSearchRefreshInterval
+	if refresh {
+		s.followSearcherRefreshing = true
+	}
+	s.followSearcherMu.Unlock()
+	if !refresh {
+		return searcher, nil
+	}
 
-	reader, okReader := s.graph.(graph.FileBlobReader)
-	streamer, okStreamer := s.graph.(graph.FileBlobStreamer)
-	refs, okRefs := s.followContentRefs()
-	if !okReader || !okStreamer || !okRefs {
-		return nil
+	defer func() {
+		s.followSearcherMu.Lock()
+		s.followSearcherAt, s.followSearcherRefreshing = time.Now(), false
+		s.followSearcherMu.Unlock()
+	}()
+	if refs, err := s.followContentRefs(); err == nil {
+		_ = searcher.Refresh(refs) // the store logs its own read failures
 	}
-	searcher = trigram.NewContentSearcher(blobContentSource{reader, streamer})
-	if err := searcher.Refresh(refs); err != nil {
-		return nil
-	}
-	s.followSearcher, s.followSearcherAt = searcher, time.Now()
-	return searcher
+	return searcher, nil
 }
 
-func (s *Server) followContentRefs() ([]trigram.ContentRef, bool) {
-	hashes, _, ok := s.followBlobHashes()
-	if !ok {
-		return nil, false
+// buildFollowSearcher builds and keeps the searcher. The caller holds
+// followSearcherMu.
+func (s *Server) buildFollowSearcher() (*trigram.ContentSearcher, error) {
+	reader, okReader := s.graph.(graph.FileBlobReader)
+	streamer, okStreamer := s.graph.(graph.FileBlobStreamer)
+	if !okReader || !okStreamer {
+		return nil, errNoFollowBlobs
+	}
+	refs, err := s.followContentRefs()
+	if err != nil {
+		return nil, err
+	}
+	searcher := trigram.NewContentSearcher(blobContentSource{reader, streamer})
+	if err := searcher.Refresh(refs); err != nil {
+		return nil, err
+	}
+	s.followSearcher, s.followSearcherAt = searcher, time.Now()
+	return searcher, nil
+}
+
+func (s *Server) followContentRefs() ([]trigram.ContentRef, error) {
+	hashes, _, err := s.followBlobHashes()
+	if err != nil {
+		return nil, err
 	}
 	refs := make([]trigram.ContentRef, 0, len(hashes))
 	for path, hash := range hashes {
 		refs = append(refs, trigram.ContentRef{Path: path, Hash: hash})
 	}
-	return refs, true
+	return refs, nil
 }
 
 // followASTSource returns an astquery.Source that reads a target's bytes from
@@ -144,8 +163,8 @@ func (s *Server) followContentRefs() ([]trigram.ContentRef, bool) {
 // search_ast parse diskless on a follower. Returns nil when no blobs are
 // servable, so the caller can fall through to a typed error.
 func (s *Server) followASTSource() func(astquery.Target) ([]byte, error) {
-	hashes, reader, ok := s.followBlobHashes()
-	if !ok {
+	hashes, reader, err := s.followBlobHashes()
+	if err != nil {
 		return nil
 	}
 	return func(t astquery.Target) ([]byte, error) {

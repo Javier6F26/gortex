@@ -284,6 +284,8 @@ is the read plane of a writer-as-job topology:
 - Publishes readiness directly (`snapshot_loaded → ready`) in seconds and
   serves live SQL reads — a follower sees the writer's committed rows
   immediately, with **no reload machinery**.
+  `search_text` is the exception: its in-memory index picks up new content at
+  most once a minute.
 - **Seals writes at three layers**: (1) the tool preset is forced to
   `readonly`/`hide` (not widenable by `GORTEX_TOOLS`); (2) the control-channel
   RPCs `track`/`untrack`/`reload`/`reload-servers` return a typed

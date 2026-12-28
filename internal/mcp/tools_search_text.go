@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"strings"
 
@@ -217,9 +218,12 @@ func (s *Server) filterTextMatchesByResolvedScope(matches []trigram.Match, resol
 // schema has no blobs (a pre-blob writer): text search cannot be served
 // diskless in that state.
 func (s *Server) handleSearchTextFollower(ctx context.Context, req mcp.CallToolRequest, query string) (*mcp.CallToolResult, error) {
-	searcher := s.followContentSearcher()
-	if searcher == nil {
+	searcher, err := s.followContentSearcher()
+	if errors.Is(err, errNoFollowBlobs) {
 		return followNoDiskError("search_text (no file blobs in the store)"), nil
+	}
+	if err != nil {
+		return mcp.NewToolResultError("search_text: reading the store failed, try again: " + err.Error()), nil
 	}
 
 	limit := req.GetInt("limit", 100)
@@ -239,6 +243,9 @@ func (s *Server) handleSearchTextFollower(ctx context.Context, req mcp.CallToolR
 		matches = searcher.GrepRegexp(ctx, re, extractRegexLiterals(query), limit)
 	} else {
 		matches = searcher.Grep(ctx, query, limit)
+	}
+	if err := ctx.Err(); err != nil {
+		return mcp.NewToolResultError("search_text: search interrupted: " + err.Error()), nil
 	}
 
 	// Sub-path scoping (no repo prefixes to expand — a follower serves an
